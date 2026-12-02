@@ -7,7 +7,7 @@
 #   * scale, rotation, meta, logo data: unchanged
 # Writes the dequantisation table + packed size into scene.json ("qpos", "packed", "packed_bytes").
 # Usage: python3 src/pack_scene.py            (run from the project root, after build_scene.py)
-import json, os, sys
+import json, os, sys, zlib
 import numpy as np
 
 D = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -48,6 +48,30 @@ open(f'{D}/scene.q.bin', 'wb').write(out)
 meta['qpos'] = {'lo': lo.round(6).tolist(), 'k': k.tolist()}
 meta['packed'] = 'scene.q.bin'
 meta['packed_bytes'] = len(out)
+
+# ---- progressive parts: the site starts after part 0 (+1) and streams the rest during the intro
+#   part 0: the project + logo (first NP splats, order untouched — the logo data is indexed by them)
+#   part 1..3: the city in rings around the project (0–500 m, 500–1200 m, beyond), original order inside a ring
+# Each part has the same layout as scene.q.bin for its own splats; part 0 also carries the logo tail.
+dist = np.hypot(pos[:, 0], pos[:, 2])
+R = np.arange(NP, N)
+RINGS = [(0, 500), (500, 1200), (1200, 1e12)]
+order = [np.arange(NP)] + [R[(dist[R] >= a) & (dist[R] < b)] for a, b in RINGS]
+def part_bytes(idx, tail=b''):
+    qq = q[idx]
+    pl = b''.join(qq[:, a].astype('<u2').view(np.uint8).reshape(-1, 2)[:, b].tobytes() for a in range(3) for b in range(2))
+    return pl + scl.reshape(-1, 3)[idx].tobytes() + qt.reshape(-1, 4)[idx].tobytes() + rgba[idx].T.copy().tobytes() + mt[idx].tobytes() + tail
+parts, start = [], 0
+for i, idx in enumerate(order):
+    b = part_bytes(idx, rest if i == 0 else b'')
+    name = f'scene.part{i}.bin'
+    open(f'{D}/{name}', 'wb').write(b)
+    parts.append({'file': name, 'start': start, 'count': int(len(idx)), 'bytes': len(b)})
+    print(f'  {name}: {len(idx):7d} splats · {len(b)/1e6:5.1f} MB raw · {len(zlib.compress(b, 6))/1e6:4.2f} MB gzip')
+    start += len(idx)
+assert start == N
+meta['parts'] = parts
+meta['parts_start_after'] = 2   # how many parts must arrive before the experience starts
 json.dump(meta, open(f'{D}/scene.json', 'w'), indent=1, ensure_ascii=False)
 
 import zlib

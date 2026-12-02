@@ -15,37 +15,14 @@ const META = await (await fetch('scene.json')).json();
 const WALKS = await fetch('assets/walks.json').then((r) => r.json()).catch(() => null);
 const RAIL = await fetch('assets/rail.json?v=1').then((r) => r.json()).catch(() => null);
 const LOAD_T0 = performance.now();
-// packed scene (src/pack_scene.py): 16-bit positions per group + planar colours — ~45% less to download
-const PACKED = !!(META.packed && META.qpos);
-const buf = await fetchProgress(PACKED ? META.packed : 'scene.bin', (p) => { $('#pgBar').style.width = (p * 35).toFixed(1) + '%'; }, PACKED ? META.packed_bytes : META.count * 27 + META.nproj * 8);
-$('#pgTxt').textContent = 'מרכיבים את העיר';
-await new Promise((r) => setTimeout(r, 30));
-
 const N = META.count, NP = META.nproj;
-let o = 0, pos, scl, qt, rgba, mt;
-if (PACKED) {
-  const u8 = new Uint8Array(buf), P = 6 * N;
-  scl = new Uint8Array(buf, P, N * 3); qt = new Uint8Array(buf, P + N * 3, N * 4);
-  const rp = P + N * 7; mt = new Uint8Array(buf, P + N * 11, N * 4); o = P + N * 15;
-  rgba = new Uint8Array(N * 4); pos = new Float32Array(N * 3);
-  const LO = META.qpos.lo, K = META.qpos.k;
-  for (let i = 0; i < N; i++) {
-    const g = mt[i * 4], lo = LO[g], k = K[g];
-    pos[i * 3] = lo[0] + (u8[i] | (u8[N + i] << 8)) * k[0];
-    pos[i * 3 + 1] = lo[1] + (u8[2 * N + i] | (u8[3 * N + i] << 8)) * k[1];
-    pos[i * 3 + 2] = lo[2] + (u8[4 * N + i] | (u8[5 * N + i] << 8)) * k[2];
-    rgba[i * 4] = u8[rp + i]; rgba[i * 4 + 1] = u8[rp + N + i]; rgba[i * 4 + 2] = u8[rp + 2 * N + i]; rgba[i * 4 + 3] = u8[rp + 3 * N + i];
-  }
-} else {
-  pos = new Float32Array(buf, 0, N * 3); o += N * 12;
-  scl = new Uint8Array(buf, o, N * 3); o += N * 3;
-  qt = new Uint8Array(buf, o, N * 4); o += N * 4;
-  rgba = new Uint8Array(buf, o, N * 4); o += N * 4;
-  mt = new Uint8Array(buf, o, N * 4); o += N * 4;
-}
-const logoXY = new Int16Array(buf.slice(o, o + NP * 4)); o += NP * 4;
-const logoC = new Uint8Array(buf, o, NP * 4);
-
+/* scene data (src/pack_scene.py): 16-bit positions per group + planar colours.
+   Progressive: META.parts = [project+logo, city 0–500 m, 500–1200 m, rest]. The experience starts once the first
+   META.parts_start_after parts are in; the rest streams in during the intro and fades in where it lands. */
+const PARTS = META.parts || [{ file: META.packed, start: 0, count: N, bytes: META.packed_bytes }];
+const START_AFTER = Math.min(META.parts_start_after || PARTS.length, PARTS.length);
+const pos = new Float32Array(N * 3), mt = new Uint8Array(N * 4);
+let logoXY = null, logoC = null, live = 0;               // live = splats loaded so far (always a prefix 0..live)
 const TW = 2048, TH = Math.ceil(N / TW);
 const tA = new Uint32Array(TW * TH * 4), tB = new Uint32Array(TW * TH * 4), tC = new Uint32Array(TW * TH * 4);
 const fv = new Float32Array(1), iv = new Int32Array(fv.buffer);
@@ -59,37 +36,59 @@ function f2h(f) {
   return (sign << 15) | (ne << 10) | (frac >> 13);
 }
 const h2 = (a, b) => (f2h(a) | (f2h(b) << 16)) >>> 0;
+const fbits = (f) => { fv[0] = f; return iv[0] >>> 0; };
 const SOFF = META.scale_enc.off, SRNG = META.scale_enc.range;
 const pv = new Float32Array(tA.buffer);
-for (let i = 0; i < N; i++) {
-  const s0 = Math.exp(scl[i * 3] / 255 * SRNG - SOFF), s1 = Math.exp(scl[i * 3 + 1] / 255 * SRNG - SOFF), s2 = Math.exp(scl[i * 3 + 2] / 255 * SRNG - SOFF);
-  let w = (qt[i * 4] - 127.5) / 127.5, x = (qt[i * 4 + 1] - 127.5) / 127.5, y = (qt[i * 4 + 2] - 127.5) / 127.5, z = (qt[i * 4 + 3] - 127.5) / 127.5;
-  const ql = Math.hypot(w, x, y, z) || 1; w /= ql; x /= ql; y /= ql; z /= ql;
-  // columns of R
-  const r00 = 1 - 2 * (y * y + z * z), r10 = 2 * (x * y + w * z), r20 = 2 * (x * z - w * y);
-  const r01 = 2 * (x * y - w * z), r11 = 1 - 2 * (x * x + z * z), r21 = 2 * (y * z + w * x);
-  const r02 = 2 * (x * z + w * y), r12 = 2 * (y * z - w * x), r22 = 1 - 2 * (x * x + y * y);
-  const M0 = r00 * s0, M1 = r10 * s0, M2 = r20 * s0, M3 = r01 * s1, M4 = r11 * s1, M5 = r21 * s1, M6 = r02 * s2, M7 = r12 * s2, M8 = r22 * s2;
-  const S00 = M0 * M0 + M3 * M3 + M6 * M6, S01 = M0 * M1 + M3 * M4 + M6 * M7, S02 = M0 * M2 + M3 * M5 + M6 * M8;
-  const S11 = M1 * M1 + M4 * M4 + M7 * M7, S12 = M1 * M2 + M4 * M5 + M7 * M8, S22 = M2 * M2 + M5 * M5 + M8 * M8;
-  const g = mt[i * 4], fl = mt[i * 4 + 1], dl = mt[i * 4 + 2], aux = mt[i * 4 + 3];
-  // normal (local z) or, for cars, heading (local x)
-  let nx = r02, ny = r12, nz = r22;
-  if (g === G.CAR) { nx = r00; ny = r10; nz = r20; }
-  const l1 = Math.abs(nx) + Math.abs(ny) + Math.abs(nz) || 1;
-  let ox = nx / l1, oy = ny / l1;
-  if (nz < 0) { const a = ox, b = oy; ox = (1 - Math.abs(b)) * (a >= 0 ? 1 : -1); oy = (1 - Math.abs(a)) * (b >= 0 ? 1 : -1); }
-  const o1 = Math.round((ox * 0.5 + 0.5) * 255), o2 = Math.round((oy * 0.5 + 0.5) * 255);
-  pv[i * 4] = pos[i * 3]; pv[i * 4 + 1] = pos[i * 3 + 1]; pv[i * 4 + 2] = pos[i * 3 + 2];
-  tA[i * 4 + 3] = ((g & 15) | ((fl & 15) << 4) | (dl << 8) | (o1 << 16) | (o2 << 24)) >>> 0;
-  tB[i * 4] = h2(S00, S01); tB[i * 4 + 1] = h2(S02, S11); tB[i * 4 + 2] = h2(S12, S22);
-  tB[i * 4 + 3] = (rgba[i * 4] | (rgba[i * 4 + 1] << 8) | (rgba[i * 4 + 2] << 16) | (rgba[i * 4 + 3] << 24)) >>> 0;
-  if (i < NP) {
-    tC[i * 4] = ((logoXY[i * 2] & 0xffff) | ((logoXY[i * 2 + 1] & 0xffff) << 16)) >>> 0;
-    tC[i * 4 + 1] = (logoC[i * 4] | (logoC[i * 4 + 1] << 8) | (logoC[i * 4 + 2] << 16) | (255 << 24)) >>> 0;
+const LO = META.qpos.lo, K = META.qpos.k;
+// decode one part (splats s..s+n) straight into the texture arrays; arrive>0 = time (s) it lands → fade-in in the shader
+function ingest(buf, s, n, arrive, j0 = 0, j1 = n) {
+  const u8 = new Uint8Array(buf), P = 6 * n;
+  const scl = new Uint8Array(buf, P, n * 3), qt = new Uint8Array(buf, P + n * 3, n * 4), rp = P + n * 7;
+  const m8 = new Uint8Array(buf, P + n * 11, n * 4), o = P + n * 15;
+  if (s === 0 && j0 === 0) { logoXY = new Int16Array(buf.slice(o, o + NP * 4)); logoC = new Uint8Array(buf, o + NP * 4, NP * 4); }
+  const ab = fbits(arrive);
+  for (let j = j0; j < j1; j++) {
+    const i = s + j, g = m8[j * 4], lo = LO[g], k = K[g];
+    const px = lo[0] + (u8[j] | (u8[n + j] << 8)) * k[0], py = lo[1] + (u8[2 * n + j] | (u8[3 * n + j] << 8)) * k[1], pz = lo[2] + (u8[4 * n + j] | (u8[5 * n + j] << 8)) * k[2];
+    pos[i * 3] = px; pos[i * 3 + 1] = py; pos[i * 3 + 2] = pz;
+    mt[i * 4] = g; mt[i * 4 + 1] = m8[j * 4 + 1]; mt[i * 4 + 2] = m8[j * 4 + 2]; mt[i * 4 + 3] = m8[j * 4 + 3];
+    const s0 = Math.exp(scl[j * 3] / 255 * SRNG - SOFF), s1 = Math.exp(scl[j * 3 + 1] / 255 * SRNG - SOFF), s2 = Math.exp(scl[j * 3 + 2] / 255 * SRNG - SOFF);
+    let w = (qt[j * 4] - 127.5) / 127.5, x = (qt[j * 4 + 1] - 127.5) / 127.5, y = (qt[j * 4 + 2] - 127.5) / 127.5, z = (qt[j * 4 + 3] - 127.5) / 127.5;
+    const ql = Math.hypot(w, x, y, z) || 1; w /= ql; x /= ql; y /= ql; z /= ql;
+    // columns of R
+    const r00 = 1 - 2 * (y * y + z * z), r10 = 2 * (x * y + w * z), r20 = 2 * (x * z - w * y);
+    const r01 = 2 * (x * y - w * z), r11 = 1 - 2 * (x * x + z * z), r21 = 2 * (y * z + w * x);
+    const r02 = 2 * (x * z + w * y), r12 = 2 * (y * z - w * x), r22 = 1 - 2 * (x * x + y * y);
+    const M0 = r00 * s0, M1 = r10 * s0, M2 = r20 * s0, M3 = r01 * s1, M4 = r11 * s1, M5 = r21 * s1, M6 = r02 * s2, M7 = r12 * s2, M8 = r22 * s2;
+    const S00 = M0 * M0 + M3 * M3 + M6 * M6, S01 = M0 * M1 + M3 * M4 + M6 * M7, S02 = M0 * M2 + M3 * M5 + M6 * M8;
+    const S11 = M1 * M1 + M4 * M4 + M7 * M7, S12 = M1 * M2 + M4 * M5 + M7 * M8, S22 = M2 * M2 + M5 * M5 + M8 * M8;
+    const fl = m8[j * 4 + 1], dl = m8[j * 4 + 2], aux = m8[j * 4 + 3];
+    // normal (local z) or, for cars, heading (local x)
+    let nx = r02, ny = r12, nz = r22;
+    if (g === G.CAR) { nx = r00; ny = r10; nz = r20; }
+    const l1 = Math.abs(nx) + Math.abs(ny) + Math.abs(nz) || 1;
+    let ox = nx / l1, oy = ny / l1;
+    if (nz < 0) { const a = ox, b = oy; ox = (1 - Math.abs(b)) * (a >= 0 ? 1 : -1); oy = (1 - Math.abs(a)) * (b >= 0 ? 1 : -1); }
+    const o1 = Math.round((ox * 0.5 + 0.5) * 255), o2 = Math.round((oy * 0.5 + 0.5) * 255);
+    pv[i * 4] = px; pv[i * 4 + 1] = py; pv[i * 4 + 2] = pz;
+    tA[i * 4 + 3] = ((g & 15) | ((fl & 15) << 4) | (dl << 8) | (o1 << 16) | (o2 << 24)) >>> 0;
+    tB[i * 4] = h2(S00, S01); tB[i * 4 + 1] = h2(S02, S11); tB[i * 4 + 2] = h2(S12, S22);
+    tB[i * 4 + 3] = (u8[rp + j] | (u8[rp + n + j] << 8) | (u8[rp + 2 * n + j] << 16) | (u8[rp + 3 * n + j] << 24)) >>> 0;
+    if (i < NP) {
+      tC[i * 4] = ((logoXY[i * 2] & 0xffff) | ((logoXY[i * 2 + 1] & 0xffff) << 16)) >>> 0;
+      tC[i * 4 + 1] = (logoC[i * 4] | (logoC[i * 4 + 1] << 8) | (logoC[i * 4 + 2] << 16) | (255 << 24)) >>> 0;
+    }
+    tC[i * 4 + 2] = aux; tC[i * 4 + 3] = ab;
   }
-  tC[i * 4 + 2] = aux;
+  if (j1 === n) live = Math.max(live, s + n);
 }
+// loading line: only the parts the start waits for
+const startBytes = PARTS.slice(0, START_AFTER).reduce((a, p) => a + p.bytes, 0);
+let doneBytes = 0;
+const fetchPart = (p, show) => fetchProgress(p.file, (f) => { if (show) $('#pgBar').style.width = (((doneBytes + f * p.bytes) / startBytes) * 35).toFixed(1) + '%'; }, p.bytes);
+for (let k = 0; k < START_AFTER; k++) { const p = PARTS[k]; ingest(await fetchPart(p, true), p.start, p.count, 0); doneBytes += p.bytes; }
+$('#pgTxt').textContent = 'מרכיבים את העיר';
+await new Promise((r) => setTimeout(r, 30));
 function mkTex(data, unit) {
   const t = gl.createTexture();
   gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(gl.TEXTURE_2D, t);
@@ -98,7 +97,15 @@ function mkTex(data, unit) {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   return t;
 }
-mkTex(tA, 0); mkTex(tB, 1); mkTex(tC, 2);
+const TEX = [mkTex(tA, 0), mkTex(tB, 1), mkTex(tC, 2)];
+// push a freshly decoded range of splats into the GPU textures (whole rows)
+function uploadRows(s, n) {
+  const y0 = Math.floor(s / TW), y1 = Math.floor((s + n - 1) / TW), rows = y1 - y0 + 1;
+  [tA, tB, tC].forEach((arr, u) => {
+    gl.activeTexture(gl.TEXTURE0 + u); gl.bindTexture(gl.TEXTURE_2D, TEX[u]);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y0, TW, rows, gl.RGBA_INTEGER, gl.UNSIGNED_INT, arr.subarray(y0 * TW * 4, (y0 + rows) * TW * 4));
+  });
+}
 
 /* ---------------------------------------------------------------- shaders */
 const VS = `#version 300 es
@@ -331,6 +338,7 @@ void main(){
   vec2 maj = min(sqrt(2.0 * l1), 900.0) * dv;
   vec2 mnr = min(sqrt(2.0 * l2), 900.0) * vec2(dv.y, -dv.x);
   vec2 ctr = p2.xy / p2.w;
+  float arr = uintBitsToFloat(C.w); if (arr > 0.0) alpha *= sstep((uTime - arr) / 1.6);
   vCol = vec4(outc, alpha);
   vPos = aQuad;
   gl_Position = vec4(ctr + aQuad.x * maj / uViewport * 2.0 + aQuad.y * mnr / uViewport * 2.0, 0.0, 1.0);
@@ -386,7 +394,8 @@ const qb = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, qb);
 gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-2, -2, 2, -2, 2, 2, -2, 2]), gl.STATIC_DRAW);
 let loc = gl.getAttribLocation(SP.p, 'aQuad'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
 const ib = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ib);
-const initIdx = new Uint32Array(N); for (let i = 0; i < N; i++) initIdx[i] = i;
+const initIdx = new Uint32Array(live); for (let i = 0; i < live; i++) initIdx[i] = i;
+let drawN = live; // instances drawn = length of the current depth-sorted index list
 gl.bufferData(gl.ARRAY_BUFFER, initIdx, gl.DYNAMIC_DRAW);
 loc = gl.getAttribLocation(SP.p, 'aIndex'); gl.enableVertexAttribArray(loc); gl.vertexAttribIPointer(loc, 1, gl.UNSIGNED_INT, 0, 0); gl.vertexAttribDivisor(loc, 1);
 const vaoK = gl.createVertexArray(); gl.bindVertexArray(vaoK);
@@ -400,7 +409,7 @@ const workerSrc = `
 let pos=null, alt=null, grp=null, N=0, NP=0, useAlt=false, key=null, cnt=null;
 const BIAS=new Float32Array(16); BIAS[0]=6; BIAS[1]=3; BIAS[2]=3; BIAS[9]=2; BIAS[10]=-60; BIAS[7]=-1.5; BIAS[6]=-1;
 onmessage=(e)=>{const d=e.data;
- if(d.pos){pos=d.pos;grp=d.grp;N=pos.length/3;NP=d.np;key=new Uint16Array(N);cnt=new Uint32Array(65536);return;}
+ if(d.pos){pos=d.pos;grp=d.grp;N=d.n||pos.length/3;NP=d.np;key=new Uint16Array(pos.length/3);cnt=new Uint32Array(65536);return;}
  if(d.alt){alt=d.alt;}
  if('useAlt' in d) useAlt=d.useAlt;
  if(d.f){const fx=d.f[0],fy=d.f[1],fz=d.f[2],ex=d.e[0],ey=d.e[1],ez=d.e[2];
@@ -413,7 +422,8 @@ onmessage=(e)=>{const d=e.data;
   const idx=new Uint32Array(N); for(let i=0;i<N;i++){idx[cnt[key[i]]++]=i;}
   postMessage({idx},[idx.buffer]);}};`;
 const worker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
-{ const g = new Uint8Array(N); for (let i = 0; i < N; i++) g[i] = mt[i * 4] & 15; worker.postMessage({ pos: new Float32Array(pos), grp: g, np: NP }); }
+function feedWorker() { const g = new Uint8Array(N); for (let i = 0; i < live; i++) g[i] = mt[i * 4] & 15; worker.postMessage({ pos: new Float32Array(pos), grp: g, np: NP, n: live }); }
+feedWorker();
 let sortBusy = false, lastSortF = [0, 0, 0], lastSortE = [1e9, 0, 0], pendingIdx = null;
 worker.onmessage = (e) => { pendingIdx = e.data.idx; sortBusy = false; };
 
@@ -1136,7 +1146,7 @@ function frame() {
   const L = tod(todV);
 
   // sorting
-  if (pendingIdx) { gl.bindBuffer(gl.ARRAY_BUFFER, ib); gl.bufferData(gl.ARRAY_BUFFER, pendingIdx, gl.DYNAMIC_DRAW); pendingIdx = null; }
+  if (pendingIdx) { gl.bindBuffer(gl.ARRAY_BUFFER, ib); gl.bufferData(gl.ARRAY_BUFFER, pendingIdx, gl.DYNAMIC_DRAW); drawN = pendingIdx.length; pendingIdx = null; }
   const moveE = Math.hypot(eye[0] - lastSortE[0], eye[1] - lastSortE[1], eye[2] - lastSortE[2]);
   if (!sortBusy && (moveE > cam.dist * 0.004 || dot(B.f, lastSortF) < 0.99995 || (!introDone && intro < 9))) {
     sortBusy = true; lastSortE = eye; lastSortF = B.f;
@@ -1170,7 +1180,7 @@ function frame() {
   gl.uniform1f(u.uHover, hoverB);
   { const b = META.buildings[sel.b]; const typical = b && sel.on && sel.f >= 1 && sel.f <= b.floors - 2; gl.uniform1f(u.uPlan, typical ? 1 : 0); gl.uniform1f(u.uPlanY, b && b.levels[sel.f] ? b.levels[sel.f].y0 : 0); }
   gl.uniform3fv(u.uLogoC, logo.c); gl.uniform3fv(u.uLogoR, logo.r); gl.uniform3fv(u.uLogoU, logo.u); gl.uniform1i(u.uNP, NP);
-  gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, N);
+  gl.drawArraysInstanced(gl.TRIANGLE_FAN, 0, 4, drawN);
 
   if (shot) {
     shot = false;
@@ -1212,7 +1222,7 @@ function frame() {
 
 // short finish of the loading line (was 5 s) — the line keeps filling right-to-left
 await new Promise((res) => {
-  const from = parseFloat($('#pgBar').style.width) || 35, t0 = performance.now(), HOLD = 1500;
+  const from = parseFloat($('#pgBar').style.width) || 35, t0 = performance.now(), HOLD = 600;
   $('#pgBar').style.transition = 'none';
   (function tick() {
     const k = Math.min(1, (performance.now() - t0) / HOLD), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
@@ -1221,9 +1231,21 @@ await new Promise((res) => {
   })();
 });
 $('#loader').classList.add('out');
-document.body.classList.remove('boot'); // now let the page images load
 startIntro();
 requestAnimationFrame(frame);
+// stream the rest of the city while the intro plays: decode in slices across frames (no stutter), upload, re-sort
+(async () => {
+  try {
+    for (let k = START_AFTER; k < PARTS.length; k++) {
+      // a page (apartments, spec…) is open: let its images have the connection, continue the city afterwards
+      while (document.querySelector('.ovl.on')) await new Promise((r) => setTimeout(r, 400));
+      const p = PARTS[k], b = await fetchPart(p, false), arrive = now() + 0.25, STEP = 40000;
+      for (let j = 0; j < p.count; j += STEP) { ingest(b, p.start, p.count, arrive, j, Math.min(p.count, j + STEP)); await new Promise((r) => requestAnimationFrame(r)); }
+      uploadRows(p.start, p.count); feedWorker(); lastSortE = [1e9, 0, 0];
+    }
+  } catch (e) { console.warn('scene streaming stopped:', e); }
+  finally { document.body.classList.remove('boot'); } // only now let the page images (renders, plans) load
+})();
 
 /* ---------------------------------------------------------------- helpers */
 async function fetchProgress(url, cb, rawBytes = 0) {
@@ -1319,3 +1341,7 @@ function fail(msg) { const e = $('#err'); e.style.display = 'flex'; e.textConten
     }
   }).observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'], attributeOldValue: true });
 })();
+
+/* ---------------------------------------------------- page images wait for the 3D city — unless a page is opened first */
+new MutationObserver(() => { if (document.body.classList.contains('boot') && document.querySelector('.ovl.on')) document.body.classList.remove('boot'); })
+  .observe(document.body, { subtree: true, attributes: true, attributeFilter: ['class'] });

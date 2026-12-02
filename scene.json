@@ -853,5 +853,32 @@
   ]
  },
  "packed": "scene.q.bin",
- "packed_bytes": 27881989
+ "packed_bytes": 27881989,
+ "parts": [
+  {
+   "file": "scene.part0.bin",
+   "start": 0,
+   "count": 140219,
+   "bytes": 4066351
+  },
+  {
+   "file": "scene.part1.bin",
+   "start": 140219,
+   "count": 320816,
+   "bytes": 6737136
+  },
+  {
+   "file": "scene.part2.bin",
+   "start": 461035,
+   "count": 304434,
+   "bytes": 6393114
+  },
+  {
+   "file": "scene.part3.bin",
+   "start": 765469,
+   "count": 508828,
+   "bytes": 10685388
+  }
+ ],
+ "parts_start_after": 2
 }
