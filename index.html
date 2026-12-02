@@ -2,7 +2,7 @@
 <html lang="he" dir="rtl">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
 <title>HELLO TLV · אורון רובע השלום</title>
 <meta name="description" content="הדמיה תלת ממדית אינטראקטיבית של פרויקט HELLO TLV — אורון רובע השלום, דרך השלום 87, תל אביב">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 32 32%22%3E%3Crect width=%2232%22 height=%2232%22 rx=%227%22 fill=%22%2334271f%22/%3E%3Cpath d=%22M9 8h14v3.2h-5.4V24h-3.2V11.2H9z%22 fill=%22%23ead3b6%22/%3E%3C/svg%3E">
@@ -441,6 +441,9 @@ body.boot .ovl{display:none!important}
 @media (max-width:820px),(pointer:coarse) and (max-height:500px){
   :root{--sb:env(safe-area-inset-bottom,0px);--st:env(safe-area-inset-top,0px);--dock:calc(72px + var(--sb))}
   canvas#gl{height:100%;width:100%}
+  /* the page itself may scroll but never zoom (iOS ignores user-scalable=no); pinch belongs to the 3D camera */
+  html,body{touch-action:pan-x pan-y}
+  canvas#gl{touch-action:none}
   /* bottom dock: whatsapp · time of day */
   .wa{bottom:calc(14px + var(--sb))}
   .timebar{bottom:calc(16px + var(--sb));max-width:calc(100vw - 140px)}
@@ -696,7 +699,7 @@ body.boot .ovl{display:none!important}
   <div class="cnbar"><i id="cnBar"></i></div>
 </section>
 
-<script src="app.js?v=33"></script>
+<script src="app.js?v=35"></script>
 <script src="apartments.js"></script>
 <script src="about.js?v=7"></script>
 <script src="pages.js?v=3"></script>

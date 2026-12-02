@@ -437,7 +437,9 @@ function basis(eye, tgt) {
 }
 let W = 1, H = 1, DPR = Math.min(window.devicePixelRatio || 1, 1.5);
 const MOB = isPhone;
+function pageZoomed() { return Math.abs((window.visualViewport?.scale || 1) - 1) > 0.01; }
 function resize() {
+  if (MOB() && pageZoomed()) return; // a (blocked) page pinch must never resize/stretch the 3D view
   W = Math.floor(innerWidth * DPR); H = Math.floor(innerHeight * DPR);
   canvas.width = W; canvas.height = H;
   // phones: pin the CSS size to the real visible area (iOS 100vh ≠ innerHeight) so the 3D map and the
@@ -447,7 +449,7 @@ function resize() {
 }
 addEventListener('resize', resize); resize();
 addEventListener('orientationchange', () => setTimeout(resize, 250));
-window.visualViewport?.addEventListener('resize', () => { if (MOB()) resize(); });
+window.visualViewport?.addEventListener('resize', () => { if (MOB() && !pageZoomed()) resize(); });
 function matrices(eye, B) {
   const { r, d, f } = B;
   const view = new Float32Array([r[0], d[0], f[0], 0, r[1], d[1], f[1], 0, r[2], d[2], f[2], 0, -dot(r, eye), -dot(d, eye), -dot(f, eye), 1]);
@@ -670,7 +672,9 @@ $('#bExplode').onclick = (e) => { sel.explode = !sel.explode; e.currentTarget.cl
 
 /* ---------------------------------------------------------------- input */
 let lastInteract = performance.now();
-const ptrs = new Map(); let dragMode = 0, downX = 0, downY = 0, moved = false, pinch0 = 0;
+const ptrs = new Map(); let dragMode = 0, downX = 0, downY = 0, moved = false, pinch0 = 0, firstTouch = null;
+// two-finger pinch starting right after the first finger: undo the little turn that finger already made
+function undoFirstFinger() { if (firstTouch && performance.now() - firstTouch.t < 400) { camT.yaw = firstTouch.yaw; camT.pitch = firstTouch.pitch; } firstTouch = null; dragMode = 0; moved = true; }
 const cursor = [0, 0, 0, 0]; let cursorT = 0;
 const pulses = [[0, 0, -99, 0], [0, 0, -99, 0], [0, 0, -99, 0], [0, 0, -99, 0]]; let pulseI = 0;
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
@@ -678,6 +682,7 @@ canvas.addEventListener('pointerdown', (e) => {
   canvas.setPointerCapture(e.pointerId); ptrs.set(e.pointerId, [e.clientX, e.clientY]);
   dragMode = (e.button === 2 || e.shiftKey || ptrs.size === 3) ? 2 : 1; downX = e.clientX; downY = e.clientY; moved = false;
   if (ptrs.size === 2) { const [a, b] = [...ptrs.values()]; pinch0 = Math.hypot(a[0] - b[0], a[1] - b[1]); }
+  if (ptrs.size === 1 && e.pointerType === 'touch') firstTouch = { yaw: camT.yaw, pitch: camT.pitch, t: performance.now() };
   stopTour(); lastInteract = performance.now();
 });
 canvas.addEventListener('pointermove', (e) => {
@@ -687,13 +692,14 @@ canvas.addEventListener('pointermove', (e) => {
   const dx = e.clientX - prev[0], dy = e.clientY - prev[1];
   ptrs.set(e.pointerId, [e.clientX, e.clientY]);
   if (Math.hypot(e.clientX - downX, e.clientY - downY) > 4) moved = true;
-  if (ptrs.size === 2) {
+  if (ptrs.size >= 2) {
+    if (e.pointerType === 'touch') return;            // touch pinch handled by the touch-gesture block below
     const [a, b] = [...ptrs.values()]; const d = Math.hypot(a[0] - b[0], a[1] - b[1]);
     if (pinch0 > 0) camT.dist = clampD(camT.dist * pinch0 / d); pinch0 = d; return;
   }
   if (dragMode === 1) {
     camT.yaw -= dx * 0.0055; camT.pitch = Math.min(1.45, Math.max(0.04, camT.pitch + dy * 0.004));
-  } else {
+  } else if (dragMode === 2) {
     const B = basis(eyeOf(cam), cam.t); const k = cam.dist * 0.0016;
     const fwd = norm([B.f[0], 0, B.f[2]]), rt = norm([B.r[0], 0, B.r[2]]);
     camT.t[0] -= (rt[0] * dx - fwd[0] * dy) * k; camT.t[2] -= (rt[2] * dx - fwd[2] * dy) * k;
@@ -701,7 +707,8 @@ canvas.addEventListener('pointermove', (e) => {
   lastInteract = performance.now();
 });
 const endPtr = (e) => {
-  ptrs.delete(e.pointerId);
+  const was = ptrs.size; ptrs.delete(e.pointerId);
+  if (was >= 2) { dragMode = 0; moved = true; }      // finger left after a pinch: don't let the remaining finger spin the scene
   if (!moved && ptrs.size === 0 && e.type === 'pointerup') onTap(e.clientX, e.clientY);
   if (ptrs.size < 2) pinch0 = 0;
 };
@@ -709,6 +716,43 @@ canvas.addEventListener('pointerup', endPtr); canvas.addEventListener('pointerca
 canvas.addEventListener('pointerleave', () => { cursorT = 0; });
 canvas.addEventListener('wheel', (e) => { e.preventDefault(); camT.dist = clampD(camT.dist * Math.exp(e.deltaY * 0.0011)); stopTour(); lastInteract = performance.now(); }, { passive: false });
 const clampD = (d) => Math.min(5200, Math.max(40, d));
+/* iPhone / touch: two-finger pinch zooms the camera in/out toward the point it looks at (the project); moving both
+   fingers together pans, like Google Earth.
+   Safari's own page zoom is blocked so the page never zooms out of the app. */
+(() => {
+  const ovl = () => document.body.classList.contains('ovl-open');
+  const two = (T) => [(T[0].clientX + T[1].clientX) / 2, (T[0].clientY + T[1].clientY) / 2, Math.hypot(T[0].clientX - T[1].clientX, T[0].clientY - T[1].clientY)];
+  let tp = null;
+  const touchDevice = matchMedia('(pointer:coarse)').matches || isPhone();
+  // iOS ignores user-scalable=no: cancel Safari's own pinch (page zoom) on phones/tablets — desktop trackpads untouched
+  if (touchDevice) for (const ev of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(ev, (e) => e.preventDefault(), { passive: false });
+  const onScene = (T) => T.length >= 2 && T[0].target === canvas && T[1].target === canvas;
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches.length >= 2) {
+      if (!ovl() && onScene(e.touches)) { tp = two(e.touches); undoFirstFinger(); stopTour(); lastInteract = performance.now(); }
+      e.preventDefault(); // never let two fingers zoom the page itself
+    }
+  }, { passive: false });
+  document.addEventListener('touchmove', (e) => {
+    if (e.touches.length < 2) return;
+    e.preventDefault();
+    if (ovl() || !tp) return;
+    const [mx, my, d] = two(e.touches);
+    if (!tp || tp[2] < 1 || d < 1) { tp = [mx, my, d]; return; }
+    // zoom straight toward what the camera looks at (the project) — angle untouched; stop at 100 m, closer than that
+    // the splats turn soft. Never pull the camera *out* to 100 m if a chapter already sits closer.
+    const near = Math.min(100, camT.dist);
+    camT.dist = Math.max(near, clampD(camT.dist * tp[2] / d));
+    const B = basis(eyeOf(cam), cam.t), k = cam.dist * 0.0016, dx = mx - tp[0], dy = my - tp[1];
+    const fwd = norm([B.f[0], 0, B.f[2]]), rt = norm([B.r[0], 0, B.r[2]]);
+    camT.t[0] -= (rt[0] * dx - fwd[0] * dy) * k; camT.t[2] -= (rt[2] * dx - fwd[2] * dy) * k;
+    const r = Math.hypot(camT.t[0], camT.t[2]); if (r > 4500) { camT.t[0] *= 4500 / r; camT.t[2] *= 4500 / r; }
+    cam.dist = camT.dist; cam.t[0] = camT.t[0]; cam.t[2] = camT.t[2];   // direct, finger-locked response
+    tp = [mx, my, d]; lastInteract = performance.now();
+  }, { passive: false });
+  const end = (e) => { if (e.touches.length < 2) tp = null; };
+  document.addEventListener('touchend', end); document.addEventListener('touchcancel', end);
+})();
 function ray(cx, cy) {
   const eye = eyeOf(cam), B = basis(eye, cam.t);
   const nx = (cx / innerWidth) * 2 - 1, ny = 1 - (cy / innerHeight) * 2;
@@ -860,7 +904,7 @@ function selectWalk(i) {
 }
 function drawWalks(eye, B, fy, t) {
   const w = innerWidth, h = innerHeight, dpr = Math.min(devicePixelRatio || 1, 2);
-  if (MOB() && (Math.floor(w * DPR) !== W || Math.floor(h * DPR) !== H)) resize(); // iOS toolbar show/hide without a resize event
+  if (MOB() && !pageZoomed() && (Math.floor(w * DPR) !== W || Math.floor(h * DPR) !== H)) resize(); // iOS toolbar show/hide without a resize event
   if (walkCv.width !== Math.round(w * dpr) || walkCv.height !== Math.round(h * dpr)) { walkCv.width = Math.round(w * dpr); walkCv.height = Math.round(h * dpr); }
   wctx.setTransform(1, 0, 0, 1, 0, 0); wctx.clearRect(0, 0, walkCv.width, walkCv.height);
   if (!(wk.on && WALKS) && !rl.on) return;
